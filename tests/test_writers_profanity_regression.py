@@ -115,7 +115,7 @@ class WritersProfanityRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(await language_filter(make_message(topic_id, text=text)))
 
     async def test_nihera_variants_and_safe_words(self):
-        for text in ("нихера", "НИХЕРА!", "Да нИхЕрА себе", "нuхера", "нихера🙂‍↕️"):
+        for text in ("нихера", "НИХЕРА!", "Да нИхЕрА себе", "нiхера", "нихера🙂‍↕️"):
             with self.subTest(text=text):
                 self.assertTrue(contains_prohibited_language(text))
                 self.assertTrue(await ProhibitedLanguageFilter()(make_message(22, text=text)))
