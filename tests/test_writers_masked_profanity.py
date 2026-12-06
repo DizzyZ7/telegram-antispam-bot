@@ -164,7 +164,7 @@ class MaskedProfanityTests(unittest.TestCase):
                 )
 
     def test_existing_plain_profanity_still_detected(self):
-        for case in ("НИХУЯ СЕБЕ", "блять", "пиздец", "fuuuck"):
+        for case in ("НИХУЯ СЕБЕ", "нихера", "НИХЕРА", "блять", "пиздец", "fuuuck"):
             with self.subTest(text=case):
                 self.assertTrue(contains_prohibited_language(case))
 
