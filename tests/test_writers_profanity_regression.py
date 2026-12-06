@@ -87,6 +87,42 @@ class WritersProfanityRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(contains_prohibited_language(text))
                 self.assertTrue(await ProhibitedLanguageFilter()(make_message(1, text=text)))
 
+    async def test_nihera_in_promo_message_is_deleted_in_regular_ikf_topics(self):
+        # Real-world regression: the previous lexicon contained naher/poher,
+        # but not the standalone colloquial swear "нихера".
+        text = "что то нынче промо на фб нихера не принесло, пока больше не буду брать🙂‍↕️"
+        self.assertEqual(
+            __import__("writers_moderation").detect_prohibited_language(text),
+            "obscene",
+        )
+        app = make_app()
+        register_writers_chat_handlers(app)
+        handler = app.dp.message.handlers[0].callback
+        scope = WritersChatScope()
+        scope.chat_id = WRITERS_CHAT_ID
+        scope_filter = WritersChatFilter(scope, app.ALLOWED_CHATS)
+        language_filter = ProhibitedLanguageFilter()
+        for topic_id in (None, 1, 22, 582868):
+            with self.subTest(topic_id=topic_id):
+                message = make_message(topic_id, text=text)
+                self.assertTrue(await scope_filter(message))
+                self.assertTrue(await language_filter(message))
+                await handler(message)
+                message.delete.assert_awaited_once()
+        # Owner-approved quiet topics still bypass ONLY profanity deletion.
+        for topic_id in EXEMPT_TOPIC_IDS:
+            with self.subTest(exempt_topic_id=topic_id):
+                self.assertFalse(await language_filter(make_message(topic_id, text=text)))
+
+    async def test_nihera_variants_and_safe_words(self):
+        for text in ("нихера", "НИХЕРА!", "Да нИхЕрА себе", "нuхера", "нихера🙂‍↕️"):
+            with self.subTest(text=text):
+                self.assertTrue(contains_prohibited_language(text))
+                self.assertTrue(await ProhibitedLanguageFilter()(make_message(22, text=text)))
+        for text in ("Херсон", "херсонская область", "нихимия тут ни при чем"):
+            with self.subTest(safe=text):
+                self.assertFalse(contains_prohibited_language(text))
+
     async def test_non_writers_chat_still_out_of_scope_and_safe_text_not_deleted(self):
         scope = WritersChatScope()
         scope.chat_id = WRITERS_CHAT_ID
