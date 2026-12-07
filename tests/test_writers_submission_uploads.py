@@ -14,12 +14,28 @@ from writers_submission.uploads import (
     TITLE_MAX,
     WORK_TYPE_MAX,
     normalize_display_filename,
+    normalize_submission_details,
     validate_staged_file,
     validate_submission_fields,
 )
 
 
 class SubmissionFieldValidationTests(unittest.TestCase):
+    def test_extra_links_report_exact_field_only_on_submit(self):
+        details = {
+            "form_version": 2, "rating": "R", "size_category": "макси",
+            "completion": "в процессе", "visual_mode": "palette",
+            "palette_colors": ["#112233", "#445566", "#778899", "#AABBCC"],
+            "extra_links": ["Телеграм-канал", "https://t.me/+Example"],
+        }
+        self.assertEqual(normalize_submission_details(details)["extra_links"],
+                         details["extra_links"])
+        with self.assertRaisesRegex(ValidationError, "extra_links:"):
+            normalize_submission_details(details, complete=True)
+        details["extra_links"] = ["https://t.me/+Example", "@test_channel"]
+        self.assertEqual(normalize_submission_details(details, complete=True)["extra_links"],
+                         ["https://t.me/+Example", "https://t.me/test_channel"])
+
     def test_required_metadata_and_payload_are_enforced(self):
         base = dict(
             title="Название",

@@ -224,7 +224,13 @@ def normalize_submission_details(value: object, *, complete: bool = False,
     links = []
     for raw in raw_links:
         if complete:
-            url = normalize_extra_link(raw)
+            try:
+                url = normalize_extra_link(raw)
+            except ValidationError as exc:
+                # Disambiguate an optional link from the required Ficbook URL.
+                raise ValidationError(f"extra_links: {exc}") from exc
+            except ValueError as exc:
+                raise ValidationError("extra_links: invalid URL") from exc
         else:
             # Autosave must work while someone is halfway through typing
             # "https://ficbook.net/..." or an optional external link.

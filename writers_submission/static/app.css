@@ -703,3 +703,19 @@ textarea {
 #descriptionCounter { font-variant-numeric:tabular-nums; }
 #warningsField { margin-top:12px; }
 #sketchCoverNotice { margin-bottom:16px; padding:12px; border-radius:12px; background:color-mix(in srgb,var(--accent) 9%,var(--surface)); }
+
+/* Validation is placed beside the first failing field, not behind the footer. */
+#editorError {
+  scroll-margin-top: 16px;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+.validation-invalid {
+  outline: 2px solid var(--danger);
+  outline-offset: 4px;
+  border-radius: 13px;
+}
+.validation-invalid input:not([type="checkbox"]),
+.validation-invalid textarea {
+  border-color: var(--danger);
+}
