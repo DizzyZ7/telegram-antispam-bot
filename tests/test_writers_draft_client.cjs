@@ -22,7 +22,7 @@ function createHarness(apiImpl) {
     current: null, attachments: [], timeline: [], autosaveTimer: null,
     autosavePending: false, savePromise: null, editSequence: 0,
     savedSequence: 0, createKey: null, uploadPending: false,
-    reloadRequired: false,
+    reloadRequired: false, bootstrapped: true,
   };
   const form = { title: { focus() {} } };
   const context = {

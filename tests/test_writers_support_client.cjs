@@ -9,7 +9,7 @@ const vm = require("node:vm");
 const source = readFileSync(resolve(__dirname, "../writers_submission/static/app.js"), "utf8");
 const draftId = "c16a5cb9-fe58-4747-af68-dcd5c2d61905";
 
-function harness({ workflow = false } = {}) {
+function harness({ workflow = false, telegram = { WebApp: { platform: "webk", version: "8.0", initData: "private-init-data" } }, hash = "" } = {}) {
   const nodes = new Map(), alerts = [], xhrs = [];
   const node = (id) => {
     if (!nodes.has(id)) nodes.set(id, {
@@ -26,11 +26,11 @@ function harness({ workflow = false } = {}) {
     getResponseHeader(name) { return name === "X-Request-ID" ? "123456abcdef" : null; }
   }
   const ctx = vm.createContext({
-    Headers, AbortController, XMLHttpRequest: FakeXHR, clearTimeout,
+    Headers, URLSearchParams, AbortController, XMLHttpRequest: FakeXHR, clearTimeout,
     navigator: { onLine: true },
     document: { getElementById: node, querySelectorAll: () => [] },
     window: {
-      Telegram: { WebApp: { platform: "webk", version: "8.0", initData: "private-init-data" } },
+      Telegram: telegram, location: { hash },
       setTimeout, clearTimeout,
       confirm: () => true, alert: (text) => alerts.push(text),
     },
@@ -44,7 +44,7 @@ function harness({ workflow = false } = {}) {
        validateReadyForm = () => true; clearEmergencyBackupIfSynced = () => {};`
     : "";
   vm.runInContext(source.replace('  document.addEventListener("DOMContentLoaded", boot);',
-    dependencies + "  window.testApp = {api, state, sendSupportReport, supportReportPayload, sendFileWithProgress, setEditorError, autosave, submitCurrent, validateReadyForm, setFields: fields => { currentFields = () => fields; }};"), ctx);
+    dependencies + "  window.testApp = {api, state, bootstrapSession, initializeWorkspace, setLoadWorkspace: fn => { loadWorkspace = fn; }, newDraft, emergencyBackupKey, sendSupportReport, supportReportPayload, sendFileWithProgress, setEditorError, autosave, submitCurrent, validateReadyForm, setFields: fields => { currentFields = () => fields; }};"), ctx);
   return { ctx, app: ctx.window.testApp, alerts, xhrs, node };
 }
 
@@ -275,4 +275,85 @@ test("server validation for additional links is distinct from the main work link
   ctx.fetch = async () => new Response(JSON.stringify({error:"validation_error",message:"extra_links: external_url must be an HTTPS URL without credentials"}), {status:422});
   await assert.rejects(app.api("/api/writers/submissions/test/submit",{method:"POST",json:{}}),
     e => e.field === "extra_links" && /Дополнительные ссылки/.test(e.message));
+});
+
+test("a blocked Telegram SDK does not prevent server verification of signed launch data", async () => {
+  const signed = "auth_date=123&user=" + encodeURIComponent(JSON.stringify({ id: 77, first_name: "A+B" })) + "&hash=signature";
+  const { ctx, app } = harness({ telegram: null, hash: "#tgWebAppData=" + encodeURIComponent(signed) });
+  const calls = [];
+  ctx.fetch = async (path, options) => {
+    calls.push(path);
+    assert.equal(JSON.parse(options.body).init_data, signed);
+    return new Response(null, { status: 204 });
+  };
+  await app.bootstrapSession();
+  assert.deepEqual(calls, ["/api/writers/session"]);
+  assert.equal(app.state.bootstrapped, true);
+  assert.equal(app.emergencyBackupKey(), "ikf-writers-unsaved-v1:77");
+  assert.equal(app.supportReportPayload().init_data, signed);
+});
+
+test("missing SDK and launch data cannot open a blank unauthenticated form", async () => {
+  const { ctx, app } = harness({ telegram: null });
+  ctx.fetch = async () => { assert.fail("no request without launch data"); };
+  await assert.rejects(app.bootstrapSession(), { code: "telegram_unavailable" });
+  assert.equal(app.state.bootstrapped, false);
+  assert.equal(app.emergencyBackupKey(), null);
+  await app.newDraft();
+  assert.equal(app.state.createKey, null);
+});
+
+test("unverified launch data never enables account-scoped drafts", async () => {
+  const signed = "user=" + encodeURIComponent(JSON.stringify({ id: 77 })) + "&hash=invalid";
+  const { ctx, app } = harness({ telegram: null, hash: "#tgWebAppData=" + encodeURIComponent(signed) });
+  ctx.fetch = async () => new Response('{"error":"telegram_auth_invalid"}', { status: 401 });
+  await assert.rejects(app.bootstrapSession(), { code: "telegram_auth_invalid" });
+  assert.equal(app.state.bootstrapped, false);
+  assert.equal(app.emergencyBackupKey(), null);
+});
+
+test("the real SDK takes precedence over hash fallback, and its signed user scopes backups", async () => {
+  const signed = "user=" + encodeURIComponent(JSON.stringify({ id: 77 })) + "&hash=signature";
+  const { ctx, app } = harness({ telegram: { WebApp: { initData: signed, initDataUnsafe: { user: { id: 999 } } } }, hash: "#tgWebAppData=other" });
+  ctx.fetch = async (_path, options) => {
+    assert.equal(JSON.parse(options.body).init_data, signed);
+    return new Response(null, { status: 204 });
+  };
+  await app.bootstrapSession();
+  assert.equal(app.emergencyBackupKey(), "ikf-writers-unsaved-v1:77");
+});
+
+test("the new-work button stays disabled until the session cookie is confirmed by a workspace read", async () => {
+  const signed = "user=" + encodeURIComponent(JSON.stringify({ id: 77 })) + "&hash=signature";
+  const { ctx, app, node } = harness({ telegram: null, hash: "#tgWebAppData=" + encodeURIComponent(signed) });
+  let acceptsCookie = false;
+  const retry = node("retryConnectionButton");
+  const hidden = new Set();
+  retry.classList.add = name => hidden.add(name);
+  retry.classList.remove = name => hidden.delete(name);
+  ctx.fetch = async (path) => path === "/api/writers/session"
+    ? new Response(null, { status: 204 })
+    : acceptsCookie
+      ? new Response('{"items":[]}')
+      : new Response('{"error":"unauthorized"}', { status: 401 });
+  app.setLoadWorkspace(() => app.api("/api/writers/submissions"));
+  await app.initializeWorkspace();
+  assert.equal(app.state.bootstrapped, false);
+  assert.equal(node("newWorkButton").disabled, true);
+  assert.equal(hidden.has("hidden"), false);
+  assert.equal(app.emergencyBackupKey(), null);
+  acceptsCookie = true;
+  await app.initializeWorkspace();
+  assert.equal(app.state.bootstrapped, true);
+  assert.equal(node("newWorkButton").disabled, false);
+  assert.equal(hidden.has("hidden"), true);
+  assert.equal(app.emergencyBackupKey(), "ikf-writers-unsaved-v1:77");
+});
+
+test("an HTML success or unexpected JSON is not a session confirmation", async () => {
+  const signed = "user=" + encodeURIComponent(JSON.stringify({ id: 77 })) + "&hash=signature";
+  const { ctx, app } = harness({ telegram: null, hash: "#tgWebAppData=" + encodeURIComponent(signed) });
+  ctx.fetch = async () => new Response('{"ok":true}');
+  await assert.rejects(app.bootstrapSession(), { code: "invalid_response" });
+  assert.equal(app.state.bootstrapped, false);
 });
