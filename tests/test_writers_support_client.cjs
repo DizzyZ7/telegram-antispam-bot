@@ -44,7 +44,7 @@ function harness({ workflow = false } = {}) {
        validateReadyForm = () => true; clearEmergencyBackupIfSynced = () => {};`
     : "";
   vm.runInContext(source.replace('  document.addEventListener("DOMContentLoaded", boot);',
-    dependencies + "  window.testApp = {api, state, sendSupportReport, supportReportPayload, sendFileWithProgress, setEditorError, autosave, submitCurrent};"), ctx);
+    dependencies + "  window.testApp = {api, state, sendSupportReport, supportReportPayload, sendFileWithProgress, setEditorError, autosave, submitCurrent, validateReadyForm, setFields: fields => { currentFields = () => fields; }};"), ctx);
   return { ctx, app: ctx.window.testApp, alerts, xhrs, node };
 }
 
@@ -221,4 +221,58 @@ test("an independent later open failure becomes current after a successful save 
   const failure = app.supportReportPayload().diagnostics.last_failure;
   assert.equal(failure.operation, "open");
   assert.equal(failure.status, 404);
+});
+
+test("additional link label is rejected locally with its field and row", async () => {
+  const {ctx, app} = harness();
+  ctx.URL = URL;
+  const values = {
+    title:"Test", work_type:"ФФ", genre:"Джен", description:"Раз. Два. Три.",
+    external_url:"https://ficbook.net/readfic/1",
+    details:{rating:"R",size_category:"макси",completion:"в процессе",visual_mode:"palette",
+      fandom:"Test",main_genres:["Драма"],warnings_present:"no",extra_links:["Телеграм-канал","https://t.me/+Example"] }
+  };
+  app.setFields(values);
+  assert.throws(() => app.validateReadyForm(), e => e.targetId === "extraLinksInput" && /записи №1/.test(e.message));
+  ctx.fetch = () => { assert.fail("Invalid form must not send requests"); };
+  await app.submitCurrent();
+  assert.equal(app.supportReportPayload().diagnostics.last_failure.field, "extra_links");
+  for (const link of ["https://t.me/+Example", "@test_channel", "t.me/test_channel", "http://t.me/test_channel", "https://example.org/work"]) {
+    values.details.extra_links = [link];
+    assert.doesNotThrow(() => app.validateReadyForm());
+  }
+  for (const link of ["http://example.org", "javascript:alert(1)", "https://user:pass@example.org", "https://t.me/"]) {
+    values.details.extra_links = [link];
+    assert.throws(() => app.validateReadyForm(), e => e.targetId === "extraLinksInput");
+  }
+});
+
+test("submit error moves to the exact field and scrolls without opening keyboard", () => {
+  const {app,node} = harness();
+  const events = [];
+  const target = node("descriptionInput");
+  const wrapper = {before: banner => events.push(["before",banner]), classList:{add: x=>events.push(["highlight",x]),remove(){} }};
+  target.closest = selector => selector === ".hidden" ? null : wrapper;
+  target.setAttribute = (name,value) => events.push([name,value]);
+  target.removeAttribute = name => events.push(["remove", name]);
+  node("reloadRequired").before = banner => events.push(["restore", banner]);
+  node("editorError").scrollIntoView = opts => events.push(["scroll",opts.block]);
+  const error = Object.assign(new Error("Описание: нужно 3 предложения"), {targetId:"descriptionInput"});
+  app.setEditorError(error.message,error,"submit");
+  assert.ok(events.some(e => e[0] === "before" && e[1] === node("editorError")));
+  assert.ok(events.some(e => e[0] === "highlight"));
+  assert.ok(events.some(e => e[0] === "scroll"));
+  assert.ok(events.some(e => e[0] === "aria-invalid" && e[1] === "true"));
+  const scrolls = events.filter(e => e[0] === "scroll").length;
+  app.setEditorError("");
+  assert.ok(events.some(e => e[0] === "remove" && e[1] === "aria-invalid"));
+  app.setEditorError("Background save failed", new Error("network error"), "save");
+  assert.equal(events.filter(e => e[0] === "scroll").length, scrolls);
+});
+
+test("server validation for additional links is distinct from the main work link", async () => {
+  const {ctx,app} = harness();
+  ctx.fetch = async () => new Response(JSON.stringify({error:"validation_error",message:"extra_links: external_url must be an HTTPS URL without credentials"}), {status:422});
+  await assert.rejects(app.api("/api/writers/submissions/test/submit",{method:"POST",json:{}}),
+    e => e.field === "extra_links" && /Дополнительные ссылки/.test(e.message));
 });

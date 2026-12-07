@@ -106,11 +106,54 @@
     banner.classList.toggle("hidden", !message);
   }
 
+  let highlightedEditorField = null;
+
   function setEditorError(message, error = null, operation = "other") {
     if (error) recordLocalSupportFailure(error, operation);
     const banner = $("editorError");
+    if (highlightedEditorField) {
+      const { target, wrapper, describedBy } = highlightedEditorField;
+      wrapper.classList.remove("validation-invalid");
+      target.removeAttribute("aria-invalid");
+      if (describedBy) target.setAttribute("aria-describedby", describedBy);
+      else target.removeAttribute("aria-describedby");
+      highlightedEditorField = null;
+    }
+    // Restore the general error location for background/transport failures.
+    const reload = $("reloadRequired");
+    if (reload && typeof reload.before === "function") reload.before(banner);
     banner.textContent = message || "";
     banner.classList.toggle("hidden", !message);
+    if (!message || (operation !== "submit" && !state.submitting)) return;
+
+    const serverTargets = {
+      description: "descriptionInput", title: "titleInput", main_genres: "mainGenresField",
+      genre: "directionInput", warnings: "warningsGroup", extra_links: "extraLinksInput",
+      external_url: "urlInput", body_text: "bodySection", palette_colors: "visualModeSection",
+      cover_file_id: "visualModeSection", fandom: "fandomInput", work_type: "workTypeField",
+      file: "attachmentsSection",
+    };
+    const id = error && (error.targetId ||
+      (error.status === 422 && serverTargets[error.field]));
+    const target = id ? $(id) : null;
+    if (target && typeof target.closest === "function" && !target.closest(".hidden")) {
+      const wrapper = target.closest(".field, .choice-field") || target;
+      if (typeof wrapper.before === "function") {
+        const row = wrapper.parentElement;
+        const anchor = row && row.matches(".field-row") ? row : wrapper;
+        anchor.before(banner);
+        wrapper.classList.add("validation-invalid");
+        const describedBy = typeof target.getAttribute === "function" ? target.getAttribute("aria-describedby") : null;
+        target.setAttribute("aria-invalid", "true");
+        target.setAttribute("aria-describedby", [describedBy, "editorError"].filter(Boolean).join(" "));
+        highlightedEditorField = { target, wrapper, describedBy };
+      }
+    }
+    // Keep the message above the sticky buttons even on a small WebView.
+    // Don't focus a text field: that would open the mobile keyboard.
+    if (typeof banner.scrollIntoView === "function") {
+      banner.scrollIntoView({ block: "start", behavior: "auto" });
+    }
   }
 
   function setBusy(active) {
@@ -167,6 +210,8 @@
     // frequent ones so authors know exactly which field to correct.
     if (status === 422 && details) {
       const validationHints = [
+        [/extra_links.*(?:at most five|maximum length)/i, "Дополнительные ссылки: до пяти адресов, не длиннее 2048 символов каждый."],
+        [/extra_links|Telegram username must|Telegram link must/i, "Дополнительные ссылки: оставь только адреса, по одному в строке (HTTPS, @канал или t.me/канал). Названия и подписи убери."],
         [/work description needs at least three sentences/i, "Описание: нужно не менее трех законченных предложений с точкой, ! или ?."],
         [/work description: max 110 words/i, "Описание: допускается максимум 110 слов."],
         [/sketch description: max 35 words and 230 characters/i, "Описание зарисовки: максимум 35 слов и 230 символов."],
@@ -211,6 +256,25 @@
     error.code = code || "request_failed";
     error.status = status;
     error.field = supportValidationField(details);
+    if (status === 422) {
+      const targets = [
+        [/extra_links|Telegram username must|Telegram link must/i, "extraLinksInput"],
+        [/sketch_profile_url/i, "sketchProfileUrlInput"],
+        [/sketch_collection_url/i, "sketchCollectionUrlInput"],
+        [/sketch_article_url|sketch reading URL/i, "sketchArticleUrlInput"],
+        [/sketch_origin/i, "sketchOriginField"], [/sketch_size/i, "sketchSizeSection"],
+        [/size_category/i, "sizeCategorySection"], [/rating/i, "ratingInput"],
+        [/completion/i, "completionSection"],
+        [/size_words|pages|parts|finished work requires/i, "finishedFields"],
+        [/visual_mode|palette colors|palette_colors|cover_file_id|editorial cover/i, "visualModeSection"],
+        [/main_genres|main genre/i, "mainGenresField"],
+        [/warnings_present|select yes or no for warnings/i, "warningsGroup"],
+        [/warnings|warning entry/i, "warningsInput"],
+        [/characters/i, "charactersInput"], [/notes/i, "notesInput"],
+      ];
+      const target = targets.find(([pattern]) => pattern.test(details));
+      if (target) error.targetId = target[1];
+    }
     error.rule = supportValidationRule(details);
     error.reference = supportReference(reference);
     return error;
@@ -239,8 +303,8 @@
     const text = String(message || "");
     const fields = [
       [/description|описани|минимум 3.*предложени/i, "description"], [/title|названи/i, "title"],
-      [/main_genres/i, "main_genres"], [/genre|жанр/i, "genre"],
-      [/warnings?|предупреждени/i, "warnings"], [/extra_links/i, "extra_links"],
+      [/main_genres|основных жанров/i, "main_genres"], [/genre|жанр/i, "genre"],
+      [/warnings?|предупреждени/i, "warnings"], [/extra_links|дополнительн[^ ]* ссылк|Telegram username must|Telegram link must/i, "extra_links"],
       [/external_url|ссылк/i, "external_url"], [/body_text/i, "body_text"],
       [/palette_colors/i, "palette_colors"], [/cover_file_id/i, "cover_file_id"],
       [/fandom|фандом/i, "fandom"], [/work_type/i, "work_type"],
@@ -311,7 +375,7 @@
 
   function recordLocalSupportFailure(error, operation) {
     if (error.supportRecorded) return;
-    const field = supportValidationField(error.message);
+    const field = error.field || supportValidationField(error.message);
     const diagnostic = {
       code: error.code || (field !== "unknown" ? "client_validation_failed" : "client_error"),
       field, rule: supportValidationRule(error.message),
@@ -632,6 +696,7 @@
   }
 
   function fillForm(submission) {
+    setEditorError("");
     const revision = submission && submission.revision ? submission.revision : {};
     const details = revision.details || {};
     form.title.value = revision.title || "";
@@ -1077,75 +1142,111 @@
     const values = currentFields();
     const sketch = values.work_type === "Зарисовка";
     const details = values.details;
-    if (!values.title || !["ФФ", "Оридж", "Зарисовка"].includes(values.work_type) ||
-        !values.genre || !details.rating || !values.description.trim()) {
-      throw new Error("Заполни название, формат, направление, рейтинг и описание.");
-    }
-    if (!sketch && (!details.size_category || !details.completion || !details.visual_mode)) {
-      throw new Error("Для большой работы выбери размер, статус и оформление.");
-    }
+    const fail = (targetId, message) => {
+      const error = new Error(message);
+      error.targetId = targetId;
+      if (targetId === "extraLinksInput") error.field = "extra_links";
+      error.code = "client_validation_failed";
+      throw error;
+    };
+    if (!values.title) fail("titleInput", "Укажи название работы.");
+    if (!["ФФ", "Оридж", "Зарисовка"].includes(values.work_type))
+      fail("workTypeField", "Выбери формат произведения.");
+    if (!values.genre) fail("directionInput", "Укажи направление работы.");
+    if (!details.rating) fail("ratingInput", "Укажи рейтинг работы.");
+    if (!values.description.trim()) fail("descriptionInput", "Заполни описание работы.");
+    if (!sketch && !details.size_category) fail("sizeCategorySection", "Выбери размер работы.");
+    if (!sketch && !details.completion) fail("completionSection", "Выбери статус работы.");
+    if (!sketch && !details.visual_mode) fail("visualModeSection", "Выбери оформление обложки.");
     if (sketch) {
       if (!["Мини/драббл", "Сборник драбблов"].includes(details.sketch_size)) {
-        throw new Error("Для зарисовки выбери размер: Мини/драббл или Сборник драбблов.");
+        fail("sketchSizeSection", "Для зарисовки выбери размер: Мини/драббл или Сборник драбблов.");
       }
       if (details.sketch_size === "Сборник драбблов" &&
           (!validDomain(details.sketch_collection_url, "ficbook.net") ||
            !/^\/readfic\/[^/?#]+/i.test(new URL(details.sketch_collection_url).pathname))) {
-        throw new Error("Для сборника нужна HTTPS-ссылка на ficbook.net/readfic/...");
+        fail("sketchCollectionUrlInput", "Для сборника нужна HTTPS-ссылка на ficbook.net/readfic/...");
       }
-      if (!details.sketch_origin || (details.sketch_origin === "Фандом" && !details.fandom)) {
-        throw new Error("Для зарисовки укажи фандом или ориджинал.");
+      if (!details.sketch_origin) {
+        fail("sketchOriginField", "Для зарисовки укажи фандом или ориджинал.");
       }
-      if (!validDomain(details.sketch_profile_url, "ficbook.net") ||
-          !validDomain(details.sketch_article_url, "telegra.ph")) {
-        throw new Error("Нужны HTTPS-ссылки на профиль Фикбука и статью telegra.ph.");
-      }
+      if (details.sketch_origin === "Фандом" && !details.fandom)
+        fail("fandomInput", "Укажи название фандома.");
+      if (!validDomain(details.sketch_profile_url, "ficbook.net"))
+        fail("sketchProfileUrlInput", "Нужна HTTPS-ссылка на профиль Фикбука.");
+      if (!validDomain(details.sketch_article_url, "telegra.ph"))
+        fail("sketchArticleUrlInput", "Нужна HTTPS-ссылка на статью telegra.ph.");
     } else {
       if (!values.external_url || !values.external_url.startsWith("https://")) {
-        throw new Error("Укажи HTTPS-ссылку на произведение на Фикбуке.");
+        fail("urlInput", "Укажи HTTPS-ссылку на произведение на Фикбуке.");
       }
       if (values.work_type === "ФФ" && !details.fandom) {
-        throw new Error("Для фанфика укажи фандом.");
+        fail("fandomInput", "Для фанфика укажи фандом.");
       }
       if (details.completion === "завершен" &&
           [details.size_words, details.pages, details.parts].some((n) => !n)) {
-        throw new Error("Для завершенной работы укажи размер, страницы и части.");
+        fail("finishedFields", "Для завершенной работы укажи размер, страницы и части.");
       }
     }
     if (!details.main_genres.length || details.main_genres.length > 3 ||
         new Set(details.main_genres.map((value) => value.toLocaleLowerCase("ru"))).size !== details.main_genres.length) {
-      throw new Error("Укажи от одного до трех разных основных жанров.");
+      fail("mainGenresField", "Укажи от одного до трех разных основных жанров.");
     }
     if (!["yes", "no"].includes(details.warnings_present)) {
-      throw new Error("Обязательно ответь на вопрос о предупреждениях: Да или Нет.");
+      fail("warningsGroup", "Обязательно ответь на вопрос о предупреждениях: Да или Нет.");
     }
     if (details.warnings_present === "yes" && (!details.warnings.length || details.warnings.length > 10)) {
-      throw new Error("При выборе «Да» перечисли от 1 до 10 предупреждений.");
+      fail("warningsInput", "При выборе «Да» перечисли от 1 до 10 предупреждений.");
     }
     const wordCount = countWords(values.description);
     if (sketch) {
       if (wordCount > 35 || values.description.length > 230) {
-        throw new Error("Описание зарисовки: не больше 35 слов и 230 символов.");
+        fail("descriptionInput", "Описание зарисовки: не больше 35 слов и 230 символов.");
       }
     } else {
       const sentenceCount = countDescriptionSentences(values.description);
       if (sentenceCount < 3) {
-        throw new Error(
+        fail("descriptionInput",
           "Нужно минимум 3 законченных предложения (с точкой, ! или ?). " +
           "Хештеги и незаконченная последняя фраза не считаются предложениями."
         );
       }
       if (wordCount > 110) {
-        throw new Error("Описание большой работы: максимум 110 слов.");
+        fail("descriptionInput", "Описание большой работы: максимум 110 слов.");
       }
     }
     if (!sketch && details.extra_links.length > 5) {
-      throw new Error("Дополнительных ссылок может быть не больше пяти.");
+      fail("extraLinksInput", "Дополнительных ссылок может быть не больше пяти.");
+    }
+    if (!sketch) {
+      // Match supported Telegram shorthand and require actual addresses,
+      // never treat labels as links. Server remains authoritative.
+      for (const [index, raw] of details.extra_links.entries()) {
+        let valid = false;
+        if (raw.length <= 2048 && /^@[A-Za-z0-9_]{5,32}$/.test(raw)) {
+          valid = true;
+        } else if (raw.length <= 2048) {
+          try {
+            const candidate = /^(?:www\.)?(?:t\.me|telegram\.me)\//i.test(raw)
+              ? "https://" + raw : raw;
+            const url = new URL(candidate);
+            const telegram = /^(?:www\.)?(?:t\.me|telegram\.me)$/i.test(url.hostname);
+            valid = /^https:\/\//i.test(candidate) ||
+              (telegram && /^http:\/\//i.test(candidate));
+            valid = valid && Boolean(url.hostname) && !url.username && !url.password;
+            if (telegram) valid = valid && !url.port && !url.hash &&
+              /^\/[A-Za-z0-9_+/-]+$/.test(url.pathname) && !/[\s\\]/u.test(raw);
+          } catch (_) { /* A label or malformed URL is not an address. */ }
+        }
+        if (!valid) fail("extraLinksInput",
+          "Дополнительные ссылки: в записи №" + (index + 1) +
+          " нужен адрес, а не название. Вставь только HTTPS-ссылку, @канал или t.me/канал.");
+      }
     }
     if (!sketch && details.visual_mode === "image" &&
         !state.pendingFiles.some((entry) => entry.source === "image") &&
         !state.attachments.some((file) => ["png", "jpeg"].includes(file.file_class))) {
-      throw new Error("Выбери свою фотографию для платной обложки.");
+      fail("visualModeSection", "Выбери свою фотографию для платной обложки.");
     }
     return values;
   }
@@ -1746,7 +1847,8 @@
     } catch (checkError) {
       setEditorError(
         "Не удалось подтвердить результат отправки: " + checkError.message +
-        " Не создавай вторую заявку. Открой черновик и проверь статус в списке работ."
+        " Не создавай вторую заявку. Открой черновик и проверь статус в списке работ.",
+        error, "submit"
       );
       return true;
     }
@@ -1810,7 +1912,8 @@
         if (await confirmSubmissionAfterFailure(error)) return;
         setEditorError(
           "Отправка не подтверждена: " + error.message +
-          " Черновик и уже загруженные вложения сохраняются. Не создавай вторую заявку."
+          " Черновик и уже загруженные вложения сохраняются. Не создавай вторую заявку.",
+          error, "submit"
         );
       } finally {
         setBusy(false);
@@ -2345,7 +2448,12 @@
       await openSubmission(state.current.id);
     });
     $("supportButton").addEventListener("click", sendSupportReport);
-    $("saveButton").addEventListener("click", () => { void saveDraftAndFiles(); });
+    $("saveButton").addEventListener("click", async () => {
+      if (await saveDraftAndFiles()) return;
+      const banner = $("editorError");
+      if (!banner.classList.contains("hidden") && typeof banner.scrollIntoView === "function")
+        banner.scrollIntoView({ block: "start", behavior: "auto" });
+    });
     $("submitButton").addEventListener("click", submitCurrent);
     $("fileInput").addEventListener("change", (event) => {
       const chosen = Array.from(event.target.files || []);
