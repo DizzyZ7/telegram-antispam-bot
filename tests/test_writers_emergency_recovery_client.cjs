@@ -24,7 +24,7 @@ function harness(userId = 77) {
     removeItem: (key) => { records.delete(key); },
   };
   const state = {
-    bootstrapped: true,
+    bootstrapped: true, verifiedUserId: userId,
     current: null,
     createKey: "create-original",
     editSequence: 1,

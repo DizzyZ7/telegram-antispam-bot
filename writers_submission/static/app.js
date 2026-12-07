@@ -23,6 +23,7 @@
     submitting: false,
     reloadRequired: false,
     bootstrapped: false,
+    verifiedUserId: null,
     paletteColors: ["#5B67F1", "#EF86AC", "#78CFBC", "#FFC777"],
     imagePreviewUrl: null,
   };
@@ -391,6 +392,25 @@
     error.supportRecorded = true;
   }
 
+  // Telegram delivers signed launch data in the URL fragment. The official
+  // SDK normally exposes Telegram.WebApp.initData, but loading that external
+  // script can fail independently of our origin. Recover only the raw signed
+  // string, never an unsigned user ID. The backend still verifies signature
+  // and age before issuing its HttpOnly session cookie.
+  let authenticatedLaunchData = "";
+  function telegramLaunchData() {
+    if (authenticatedLaunchData) return authenticatedLaunchData;
+    if (tg && typeof tg.initData === "string" && tg.initData) return tg.initData;
+    try {
+      const fragment = (window.location?.hash || "").replace(/^#/, "");
+      const params = new URLSearchParams(fragment);
+      const values = params.getAll("tgWebAppData");
+      return values.length === 1 ? values[0] : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
   function supportReportPayload() {
     const last = supportDiagnostics.lastFailure;
     const operation = last && last.operation;
@@ -400,7 +420,7 @@
       ? tg.platform : "unknown";
     const current = state.current || {};
     return {
-      init_data: tg && tg.initData ? tg.initData : "", category, platform,
+      init_data: telegramLaunchData(), category, platform,
       diagnostics: {
         schema: 1, build: "support-v1",
         telegram_version: tg && /^[0-9]{1,4}(\.[0-9]{1,4}){0,3}$/.test(tg.version) ? tg.version : "unknown",
@@ -421,14 +441,15 @@
   // Refresh a signed session once. Never trust initDataUnsafe for authentication.
   let sessionRefreshPromise = null;
   async function refreshTelegramSession(preserveFailure = false) {
-    if (!tg || !tg.initData) return false;
+    const initData = telegramLaunchData();
+    if (!initData) return false;
     if (!sessionRefreshPromise) {
       const started = Date.now();
       sessionRefreshPromise = fetch("/api/writers/session", {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ init_data: tg.initData }),
+        body: JSON.stringify({ init_data: initData }),
       }).then(response => {
         const restored = response.status === 204;
         recordSupportRequest("/api/writers/session", "POST", response.status,
@@ -545,21 +566,46 @@
   }
 
   async function bootstrapSession() {
-    if (!tg) {
-      throw new Error("Mini App нужно открыть внутри Telegram.");
+    state.bootstrapped = false;
+    state.verifiedUserId = null;
+    // The bridge is optional for authentication, not the signed launch data.
+    try {
+      tg?.ready?.();
+      tg?.expand?.();
+    } catch (_) {
+      // Bridge UI methods must not prevent a valid session handshake.
     }
-    tg.ready();
-    tg.expand();
-
-    const initData = window.Telegram.WebApp.initData;
+    const initData = telegramLaunchData();
     if (!initData) {
-      throw new Error("Telegram не передал данные авторизации.");
+      const error = new Error(tg
+        ? "Telegram не передал данные авторизации. Закрой Mini App и открой его через кнопку в боте."
+        : "Не удалось подключиться к Telegram. Если ты уже в Telegram, проверь интернет и нажми «Повторить подключение» или открой Mini App заново через бота.");
+      error.code = tg ? "init_data_missing" : "telegram_unavailable";
+      throw error;
     }
 
     await api("/api/writers/session", {
       method: "POST",
       json: { init_data: initData },
+      verify: (payload) => {
+        if (payload !== null) {
+          const error = new Error("Сервер не подтвердил сессию Telegram. Повтори подключение.");
+          error.code = "invalid_response";
+          throw error;
+        }
+      },
     });
+    // Scope local recovery to the same user whose signed data was accepted.
+    // No use of initDataUnsafe, and no persistence of the credentials.
+    const user = JSON.parse(new URLSearchParams(initData).get("user") || "null");
+    const id = user && user.id;
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      const error = new Error("Не удалось подтвердить аккаунт Telegram. Открой Mini App заново через бота.");
+      error.code = "telegram_auth_invalid";
+      throw error;
+    }
+    authenticatedLaunchData = initData;
+    state.verifiedUserId = id;
     state.bootstrapped = true;
   }
 
@@ -757,8 +803,7 @@
   const LOCAL_BACKUP_TTL_MS = 48 * 60 * 60 * 1000;
 
   function emergencyBackupKey() {
-    const user = tg && tg.initDataUnsafe && tg.initDataUnsafe.user;
-    const id = user && Number(user.id);
+    const id = state.verifiedUserId;
     return state.bootstrapped && Number.isSafeInteger(id) && id > 0
       ? "ikf-writers-unsaved-v1:" + id : null;
   }
@@ -1574,6 +1619,7 @@
   }
 
   async function newDraft() {
+    if (!state.bootstrapped) return false;
     // Header action remains visible when the editor is open. Never discard
     // the previous unsaved form by starting a new one while saving/failing.
     if (!views.editor.classList.contains("hidden")) {
@@ -2423,6 +2469,12 @@
 
   function bindEvents() {
     $("newWorkButton").addEventListener("click", () => { void newDraft(); });
+    $("retryConnectionButton").addEventListener("click", () => {
+      // With no launch data, retry loading the official SDK as well.
+      // No editor has been opened, so reloading cannot discard form edits.
+      if (!telegramLaunchData()) window.location.reload();
+      else void initializeWorkspace();
+    });
     $("editorBackButton").addEventListener("click", async () => {
       if (state.pendingFiles.length && !window.confirm(
         "Выбранные файлы еще не отправлены. Текст черновика сохранится, но файлы придется выбрать заново. Выйти?"
@@ -2521,27 +2573,43 @@
     });
   }
 
+  let initializingWorkspace = false;
+  async function initializeWorkspace() {
+    if (initializingWorkspace) return;
+    initializingWorkspace = true;
+    $("newWorkButton").disabled = true;
+    $("retryConnectionButton").classList.add("hidden");
+    setBusy(true);
+    try {
+      await bootstrapSession();
+      // Confirm the session cookie actually works before opening any form.
+      await loadWorkspace();
+      show("workspace");
+      setBanner("");
+      showEmergencyRecovery();
+      $("newWorkButton").disabled = false;
+    } catch (error) {
+      state.bootstrapped = false;
+      state.verifiedUserId = null;
+      setBanner(
+        (error.message || "Не удалось открыть Writers Submission.") +
+        " Создание работы станет доступно после подключения.",
+        "error", error, "session"
+      );
+      $("retryConnectionButton").classList.remove("hidden");
+    } finally {
+      initializingWorkspace = false;
+      setBusy(false);
+      updateActionAvailability();
+    }
+  }
+
   async function boot() {
     bindEvents();
     renderAttachments();
     renderPalette();
     updateDynamicSections();
-    setBusy(true);
-    try {
-      await bootstrapSession();
-      await loadWorkspace();
-      show("workspace");
-      setBanner("");
-      showEmergencyRecovery();
-    } catch (error) {
-      setBanner(
-        error.message || "Не удалось открыть Writers Submission.",
-        "error", error, "session"
-      );
-    } finally {
-      setBusy(false);
-      updateActionAvailability();
-    }
+    await initializeWorkspace();
   }
 
   document.addEventListener("DOMContentLoaded", boot);
