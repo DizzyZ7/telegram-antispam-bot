@@ -149,3 +149,65 @@ test("malformed HTTP 201 retains original draft key instead of creating duplicat
   assert.equal(h.state.current.id, "draft-safe");
   assert.deepEqual(keys, ["create-retry-stable", "create-retry-stable"]);
 });
+
+const revisionLogic = section("  async function withdrawCurrent() {", "  async function reloadDraftSafely()");
+function revisionHarness(apiImpl, openImpl) {
+  const calls = [], banners = [];
+  const state = {
+    current: { id: "same-work", status: "WITHDRAWN", revision: { id: "old" } },
+    revisionRequest: null,
+    attachments: [{ id: "historical-file" }],
+  };
+  let keyCounter = 0;
+  const context = {
+    state, window: { confirm: () => true },
+    setBusy() {}, setBanner(message) { banners.push(message); },
+    makeIdempotencyKey: () => "revision-" + (++keyCounter),
+    api: async (url, options) => {
+      calls.push({ url, options });
+      return apiImpl(url, options);
+    },
+    openSubmission: async id => {
+      assert.equal(id, "same-work");
+      await openImpl(state);
+    },
+  };
+  vm.runInNewContext(revisionLogic + "\nthis.actions={withdrawCurrent,createRevision};", context);
+  return { state, calls, banners, context, ...context.actions };
+}
+test("withdrawn form restores the same work and reloads server attachments", async () => {
+  const restored = { id: "same-work", status: "DRAFT", revision: { id: "new" } };
+  const h = revisionHarness(async () => ({ submission: restored }), async state => {
+    state.current = restored;
+    state.attachments = [{ id: "copied-file" }];
+  });
+  await h.createRevision();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0].url, "/api/writers/submissions/same-work/revisions");
+  assert.equal(h.state.current.status, "DRAFT");
+  assert.equal(h.state.attachments[0].id, "copied-file");
+  assert.equal(h.state.revisionRequest, null);
+  await h.createRevision();
+  assert.equal(h.calls.length, 1, "cannot restore an already editable draft again");
+});
+test("lost restore response retains idempotency key and original form", async () => {
+  let count = 0;
+  const restored = { id: "same-work", status: "DRAFT", revision: { id: "new" } };
+  const h = revisionHarness(async () => {
+    if (++count === 1) throw new Error("Disconnected");
+    return { submission: restored };
+  }, async state => { state.current = restored; });
+  await h.createRevision();
+  assert.equal(h.state.current.status, "WITHDRAWN");
+  assert.equal(h.state.attachments[0].id, "historical-file");
+  await h.createRevision();
+  assert.equal(h.calls[0].options.headers["Idempotency-Key"], h.calls[1].options.headers["Idempotency-Key"]);
+  assert.equal(h.state.current.status, "DRAFT");
+});
+test("canceling withdrawal does not send a network request", async () => {
+  const h = revisionHarness(async () => assert.fail("unexpected call"), async () => {});
+  h.state.current.status = "SUBMITTED";
+  h.context.window.confirm = () => false;
+  await h.withdrawCurrent();
+  assert.equal(h.calls.length, 0);
+});

@@ -769,7 +769,7 @@ class WritersSubmissionPostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[1]["revision_number"], 2)
         self.assertEqual(rows[1]["state"], "DRAFT")
 
-    async def test_withdraw_is_idempotent_and_terminal(self):
+    async def test_withdraw_is_idempotent_until_restored(self):
         created = await self.storage.create_submission(
             author_user_id=77,
             writers_chat_id=-1002619489118,
@@ -802,6 +802,143 @@ class WritersSubmissionPostgresTests(unittest.IsolatedAsyncioTestCase):
                 now=103,
             )
 
+
+    async def test_withdrawn_submitted_work_reopens_same_work_and_reformats_once(self):
+        draft = await self.storage.create_submission(
+            author_user_id=77, writers_chat_id=-1002619489118,
+            fields=fields("Отозванная работа"), now=100,
+            idempotency_key="withdraw-reopen-create",
+        )
+        stored = await self.storage.add_ready_file(
+            submission_id=draft.id, author_user_id=77,
+            revision_id=draft.revision.id,
+            upload=ValidatedUpload(
+                safe_filename="story.txt", file_class="txt",
+                declared_mime="text/plain", byte_size=12, sha256="a" * 64,
+            ),
+            telegram_file_id="telegram-file", telegram_file_unique_id="file-unique",
+            storage_chat_id=-100222, storage_message_id=555, max_files=3, now=101,
+        )
+        draft = await self.storage.get_for_author(draft.id, 77)
+        sent = await self.storage.seal_and_submit(
+            submission_id=draft.id, author_user_id=77, expected_version=draft.version,
+            now=110, idempotency_key="withdraw-reopen-submit",
+        )
+        await self.storage.pool.execute(
+            "UPDATE writers_submission_outbox SET state='PERMANENT_FAILED' "
+            "WHERE submission_id=$1 AND event_type='MODERATION_CARD'", sent.id,
+        )
+        await self.storage.withdraw_submission(
+            submission_id=sent.id, author_user_id=77, now=111,
+            idempotency_key="withdraw-reopen-withdraw",
+        )
+        self.assertIsNone(await self.storage.retry_failed_moderation_delivery(
+            submission_id=sent.id, now=112,
+        ))
+        health = await self.storage.get_moderation_delivery_health(now=112)
+        self.assertEqual(health["problem_count"], 0)
+        # Even an outstanding pending job must not be picked after restoration.
+        await self.storage.pool.execute(
+            "UPDATE writers_submission_outbox SET state='PENDING' "
+            "WHERE submission_id=$1 AND event_type='MODERATION_CARD'", sent.id,
+        )
+        with self.assertRaises(ConflictError):
+            await self.storage.claim_submission(
+                submission_id=sent.id, revision_id=sent.revision.id,
+                reviewer_user_id=9001, now=112,
+            )
+        self.assertIsNone(await self.storage.retry_failed_owner_preview(
+            submission_id=sent.id, now=112,
+        ))
+        with self.assertRaises(NotFoundError):
+            await self.storage.create_revision(
+                submission_id=sent.id, author_user_id=88,
+                idempotency_key="unauthorized-reopen", now=113,
+            )
+        reopened = await self.storage.create_revision(
+            submission_id=sent.id, author_user_id=77,
+            idempotency_key="withdraw-reopen-revision", now=114,
+        )
+        duplicate = await self.storage.create_revision(
+            submission_id=sent.id, author_user_id=77,
+            idempotency_key="withdraw-reopen-revision", now=115,
+        )
+        self.assertEqual(reopened.id, sent.id)
+        self.assertEqual(reopened.status, SubmissionStatus.DRAFT)
+        self.assertEqual(reopened.revision.title, sent.revision.title)
+        self.assertEqual(reopened.revision.description, sent.revision.description)
+        self.assertNotEqual(reopened.revision.id, sent.revision.id)
+        self.assertEqual(duplicate.revision.id, reopened.revision.id)
+        self.assertEqual(duplicate.version, reopened.version)
+        files = await self.storage.list_files_for_author(
+            submission_id=sent.id, author_user_id=77,
+        )
+        self.assertEqual(len(files), 1)
+        self.assertNotEqual(files[0].id, stored.id)
+        self.assertEqual(files[0].revision_id, reopened.revision.id)
+        self.assertEqual(files[0].telegram_file_id, stored.telegram_file_id)
+        self.assertIsNone(files[0].storage_message_id)
+        with self.assertRaises(ConflictError):
+            await self.storage.create_revision(
+                submission_id=sent.id, author_user_id=77,
+                idempotency_key="duplicate-reopen-other-key", now=115,
+            )
+        resent = await self.storage.seal_and_submit(
+            submission_id=sent.id, author_user_id=77,
+            expected_version=reopened.version, now=116,
+            idempotency_key="withdraw-reopen-submit-again",
+        )
+        self.assertEqual(resent.status, SubmissionStatus.SUBMITTED)
+        self.assertEqual((await self.storage.get_author_work_billing(
+            author_user_id=77))["submitted_works"], 1)
+        jobs = await self.storage.claim_due_outbox(
+            worker_id="withdraw-worker", now=117, lease_seconds=60, limit=20,
+        )
+        moderation = [job for job in jobs if job.event_type.value == "MODERATION_CARD"]
+        self.assertEqual([job.revision_id for job in moderation], [resent.revision.id])
+        with self.assertRaises(NotFoundError):
+            await self.storage.claim_submission(
+                submission_id=sent.id, revision_id=sent.revision.id,
+                reviewer_user_id=9001, now=118,
+            )
+        await self.storage.claim_submission(
+            submission_id=resent.id, revision_id=resent.revision.id,
+            reviewer_user_id=9001, now=119,
+        )
+        await self.storage.decide_submission(
+            submission_id=resent.id, revision_id=resent.revision.id,
+            reviewer_user_id=9001, action=ReviewAction.APPROVE,
+            comment=None, now=120,
+        )
+        owner = await self.storage.pool.fetch(
+            "SELECT revision_id FROM writers_submission_outbox "
+            "WHERE submission_id=$1 AND event_type='OWNER_PREVIEW'", resent.id,
+        )
+        self.assertEqual([row["revision_id"] for row in owner], [resent.revision.id])
+        old = await self.storage.get_moderation_delivery_context(
+            submission_id=sent.id, revision_id=sent.revision.id,
+        )
+        self.assertEqual(old.files[0].id, stored.id)
+
+    async def test_withdrawn_unsubmitted_draft_can_be_reopened(self):
+        draft = await self.storage.create_submission(
+            author_user_id=77, writers_chat_id=-1002619489118,
+            fields=fields("Неотправленный текст"), now=100,
+            idempotency_key="withdraw-draft-create",
+        )
+        await self.storage.withdraw_submission(
+            submission_id=draft.id, author_user_id=77,
+            now=101, idempotency_key="withdraw-draft-withdraw",
+        )
+        reopened = await self.storage.create_revision(
+            submission_id=draft.id, author_user_id=77,
+            now=102, idempotency_key="withdraw-draft-reopen",
+        )
+        self.assertEqual(reopened.status, SubmissionStatus.DRAFT)
+        self.assertEqual(reopened.id, draft.id)
+        self.assertEqual(reopened.revision.title, draft.revision.title)
+        self.assertEqual((await self.storage.get_author_work_billing(
+            author_user_id=77))["submitted_works"], 0)
 
     async def test_old_file_class_constraint_migrates_and_preserves_attachments(self):
         # Reproduce a real production installation originally created before

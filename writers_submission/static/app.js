@@ -18,6 +18,7 @@
     savedSequence: 0,
     createKey: null,
     submitKey: null,
+    revisionRequest: null,
     uploadPending: false,
     uploadPreparing: false,
     submitting: false,
@@ -1512,13 +1513,17 @@
     });
 
     const feedback = $("detailFeedback");
-    const feedbackText = state.current.feedback || "";
+    const withdrawn = state.current.status === "WITHDRAWN";
+    const feedbackText = withdrawn
+      ? "Работа отозвана и не находится на проверке. Восстанови черновик, чтобы сохранить заполненную анкету и отправить ее заново."
+      : (state.current.feedback || "");
     feedback.textContent = feedbackText;
     feedback.classList.toggle("hidden", !feedbackText);
 
+    $("revisionButton").textContent = withdrawn ? "Восстановить черновик" : "Создать новую редакцию";
     $("revisionButton").classList.toggle(
       "hidden",
-      state.current.status !== "CHANGES_REQUESTED"
+      !withdrawn && state.current.status !== "CHANGES_REQUESTED"
     );
     $("withdrawButton").classList.toggle(
       "hidden",
@@ -2368,6 +2373,9 @@
     if (!state.current) {
       return;
     }
+    if (!window.confirm(
+      "Отозвать работу? Проверка остановится. Анкету можно будет восстановить в черновиках из раздела «Решенные»."
+    )) return;
     setBusy(true);
     try {
       const payload = await api(
@@ -2392,34 +2400,41 @@
   }
 
   async function createRevision() {
-    if (!state.current) {
+    if (!state.current || !["WITHDRAWN", "CHANGES_REQUESTED"].includes(state.current.status)) {
       return;
+    }
+    const submissionId = state.current.id;
+    const sourceId = state.current.revision.id;
+    const requestScope = String(submissionId) + ":" + String(sourceId);
+    if (!state.revisionRequest || state.revisionRequest.scope !== requestScope) {
+      state.revisionRequest = { scope: requestScope, key: makeIdempotencyKey("revision") };
     }
     setBusy(true);
     try {
       const payload = await api(
-        `/api/writers/submissions/${encodeURIComponent(state.current.id)}/revisions`,
+        `/api/writers/submissions/${encodeURIComponent(submissionId)}/revisions`,
         {
           method: "POST",
           headers: {
-            "Idempotency-Key": makeIdempotencyKey("revision"),
+            "Idempotency-Key": state.revisionRequest.key,
           },
           json: {},
         }
       );
-      state.current = payload.submission;
-      state.attachments = [];
-      clearPendingFiles();
-      fillForm(state.current);
-      state.editSequence = 0;
-      state.savedSequence = 0;
-      state.createKey = null;
-    state.submitKey = null;
-      renderAttachments();
-      setReloadRequired(false);
-      show("editor");
+      if (!payload || !payload.submission ||
+          String(payload.submission.id) !== String(submissionId) ||
+          payload.submission.status !== "DRAFT") {
+        throw new Error("Не удалось подтвердить восстановление. Открой эту же работу в списке и проверь ее статус.");
+      }
+      // Read the newly restored revision, including persisted attachments.
+      // Keep the same request key if the response/opening was interrupted.
+      await openSubmission(submissionId);
+      if (state.current && state.current.status === "DRAFT" &&
+          String(state.current.id) === String(submissionId)) {
+        state.revisionRequest = null;
+      }
     } catch (error) {
-      setBanner(error.message || "Не удалось создать редакцию.", "error");
+      setBanner(error.message || "Не удалось восстановить черновик. Проверь эту же работу в списке.", "error");
     } finally {
       setBusy(false);
     }
