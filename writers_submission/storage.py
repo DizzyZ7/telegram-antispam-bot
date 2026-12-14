@@ -1486,35 +1486,54 @@ class PostgresWritersSubmissionStorage:
                 )
                 if submission is None:
                     raise NotFoundError("Submission was not found")
-                if (
-                    str(submission["status"])
-                    != SubmissionStatus.CHANGES_REQUESTED.value
-                ):
+                status = str(submission["status"])
+                if status not in {
+                    SubmissionStatus.CHANGES_REQUESTED.value,
+                    SubmissionStatus.WITHDRAWN.value,
+                }:
                     raise ConflictError(
-                        "A new revision requires CHANGES_REQUESTED state"
+                        "A new revision requires CHANGES_REQUESTED or WITHDRAWN state"
                     )
+                # A withdrawn draft may contain edits newer than the sealed
+                # revision. Always restore the latest author-owned snapshot.
+                draft_source = (
+                    submission["current_draft_revision_id"]
+                    if status == SubmissionStatus.WITHDRAWN.value else None
+                )
                 source_revision_id = _uuid(
-                    submission["current_submitted_revision_id"]
+                    draft_source or submission["current_submitted_revision_id"]
                 )
                 if source_revision_id is None:
-                    raise ConflictError("Submission has no sealed revision")
+                    raise ConflictError("Submission has no revision to restore")
 
                 source = await connection.fetchrow(
                     """
                     SELECT *
                     FROM writers_submission_revisions
-                    WHERE id = $1
-                      AND submission_id = $2
-                      AND state = 'SEALED'
+                    WHERE id = $1 AND submission_id = $2 AND state = $3
                     """,
                     source_revision_id,
                     submission_id,
+                    "DRAFT" if draft_source else "SEALED",
                 )
                 if source is None:
-                    raise ConflictError("Submitted revision is unavailable")
+                    raise ConflictError("Source revision is unavailable")
 
                 revision_id = uuid4()
                 revision_number = int(source["revision_number"]) + 1
+                source_files = await connection.fetch(
+                    """
+                    SELECT * FROM writers_submission_files
+                    WHERE submission_id = $1 AND revision_id = $2
+                    ORDER BY created_at, id
+                    """,
+                    submission_id, source_revision_id,
+                )
+                file_ids = {str(row["id"]): uuid4() for row in source_files}
+                details = json.loads(str(source["details_json"] or "{}"))
+                if details.get("cover_file_id"):
+                    cover_id = file_ids.get(str(details["cover_file_id"]))
+                    details["cover_file_id"] = str(cover_id) if cover_id else None
                 await connection.execute(
                     """
                     INSERT INTO writers_submission_revisions(
@@ -1547,9 +1566,28 @@ class PostgresWritersSubmissionStorage:
                     source["description"],
                     source["body_text"],
                     source["external_url"],
-                    source["details_json"],
+                    json.dumps(details, ensure_ascii=False, separators=(",", ":")),
                     now,
                 )
+                # Telegram file IDs can be reused without uploading the bytes.
+                # The historical revision owns the original staging message;
+                # deleting a copied attachment must not delete that message.
+                for row in source_files:
+                    await connection.execute(
+                        """
+                        INSERT INTO writers_submission_files(
+                            id, submission_id, revision_id, safe_filename,
+                            declared_mime, detected_file_class, byte_size, sha256,
+                            telegram_file_id, telegram_file_unique_id, created_at
+                        )
+                        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+                        """,
+                        file_ids[str(row["id"])], submission_id, revision_id,
+                        row["safe_filename"], row["declared_mime"],
+                        row["detected_file_class"], row["byte_size"], row["sha256"],
+                        row["telegram_file_id"], row["telegram_file_unique_id"],
+                        row["created_at"],
+                    )
                 await connection.execute(
                     """
                     UPDATE writers_submissions
@@ -1585,6 +1623,7 @@ class PostgresWritersSubmissionStorage:
                         {
                             "revision_number": revision_number,
                             "source_revision_id": str(source_revision_id),
+                            "restored_withdrawn": status == SubmissionStatus.WITHDRAWN.value,
                         },
                         separators=(",", ":"),
                     ),
@@ -1907,10 +1946,10 @@ class PostgresWritersSubmissionStorage:
             """
             SELECT *
             FROM writers_submission_files
-            WHERE submission_id = $1
+            WHERE submission_id = $1 AND revision_id = $2
             ORDER BY created_at, id
             """,
-            submission_id,
+            submission_id, owned.revision.id,
         )
         return [_file_from_row(row) for row in rows]
 
@@ -3259,6 +3298,7 @@ class PostgresWritersSubmissionStorage:
             JOIN writers_submissions AS s ON s.id = o.submission_id
             WHERE o.event_type = 'MODERATION_CARD'
               AND o.revision_id = s.current_submitted_revision_id
+              AND s.status NOT IN ('DRAFT', 'WITHDRAWN')
             ORDER BY
                 CASE WHEN o.state = 'PERMANENT_FAILED' THEN 0
                      WHEN o.state = 'RETRYABLE_FAILED' THEN 1
@@ -3309,8 +3349,8 @@ class PostgresWritersSubmissionStorage:
             FROM writers_submissions AS s
             LEFT JOIN writers_submission_revisions AS r
               ON r.id = COALESCE(
-                  s.current_submitted_revision_id,
-                  s.current_draft_revision_id
+                  s.current_draft_revision_id,
+                  s.current_submitted_revision_id
               )
             LEFT JOIN writers_submission_outbox AS o
               ON o.submission_id = s.id
@@ -3344,6 +3384,7 @@ class PostgresWritersSubmissionStorage:
             WHERE s.id = $1 AND o.submission_id = s.id
               AND o.revision_id = s.current_submitted_revision_id
               AND o.event_type = 'MODERATION_CARD'
+              AND s.status NOT IN ('DRAFT', 'WITHDRAWN')
               AND o.state IN ('RETRYABLE_FAILED', 'PERMANENT_FAILED')
             RETURNING o.submission_id
             """,
@@ -3359,7 +3400,10 @@ class PostgresWritersSubmissionStorage:
             SELECT o.state, COUNT(*) AS quantity,
                    MIN(o.created_at) AS oldest_at
             FROM writers_submission_outbox AS o
+            JOIN writers_submissions AS s ON s.id = o.submission_id
             WHERE o.event_type = 'MODERATION_CARD'
+              AND o.revision_id = s.current_submitted_revision_id
+              AND s.status NOT IN ('DRAFT', 'WITHDRAWN')
               AND o.state <> 'DELIVERED'
               AND (
                 o.state = 'PERMANENT_FAILED'
@@ -3399,14 +3443,23 @@ class PostgresWritersSubmissionStorage:
             """
             WITH candidates AS (
                 SELECT id
-                FROM writers_submission_outbox
-                WHERE (
+                FROM writers_submission_outbox AS candidate
+                WHERE ((
                     state IN ('PENDING', 'RETRYABLE_FAILED')
                     AND next_attempt_at <= $1
                 ) OR (
                     state = 'IN_FLIGHT'
                     AND lease_until IS NOT NULL
                     AND lease_until <= $1
+                ))
+                AND (
+                    candidate.event_type <> 'MODERATION_CARD'
+                    OR EXISTS (
+                        SELECT 1 FROM writers_submissions AS s
+                        WHERE s.id = candidate.submission_id
+                          AND s.current_submitted_revision_id = candidate.revision_id
+                          AND s.status NOT IN ('DRAFT', 'WITHDRAWN')
+                    )
                 )
                 ORDER BY next_attempt_at, created_at, id
                 FOR UPDATE SKIP LOCKED
